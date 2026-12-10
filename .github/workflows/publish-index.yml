@@ -1,0 +1,68 @@
+name: Publish application index
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - index.json
+      - .github/workflows/publish-index.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: hyperapps-index-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate index JSON
+        run: |
+          python -m json.tool index.json >/dev/null
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          data = json.loads(Path("index.json").read_text())
+          if data.get("schemaVersion") != 1:
+              raise SystemExit("Unsupported schemaVersion")
+          if not isinstance(data.get("apps"), list):
+              raise SystemExit("index.json apps must be an array")
+          for app in data["apps"]:
+              required = ("id", "name", "description", "version", "appid",
+                          "platform", "arch", "package", "sha256", "size")
+              missing = [key for key in required if key not in app]
+              if missing:
+                  raise SystemExit(f"{app.get('id', '<unknown>')}: missing {missing}")
+              if app["platform"] != "youdao-x5" or app["arch"] != "armv7hf":
+                  raise SystemExit(f"{app['id']}: unsupported platform/arch")
+              package = Path(app["package"])
+              if not package.is_file():
+                  raise SystemExit(f"{app['id']}: package not found: {package}")
+              import hashlib
+              payload = package.read_bytes()
+              digest = hashlib.sha256(payload).hexdigest()
+              if digest.lower() != app["sha256"].lower():
+                  raise SystemExit(f"{app['id']}: SHA-256 mismatch")
+              if len(payload) != app["size"]:
+                  raise SystemExit(f"{app['id']}: size mismatch")
+          PY
+
+      - name: Publish rolling index release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete APPS-INDEX --yes --cleanup-tag || true
+          gh release create APPS-INDEX index.json \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_SHA}" \
+            --title "HyperApps application index" \
+            --notes "Rolling application index for Youdao X5 (youdao-x5 / armv7hf)."
